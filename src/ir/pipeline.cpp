@@ -572,6 +572,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (reload_constant_loads(m, f)) eliminate_dead_code(f);
         sink_into_arms(f);
         if (drop_stores_of_loaded_values(f)) drop_dead(f), eliminate_dead_code(f);
+        if constexpr (arch_info.arch == Arch::A64)
+            if (fold_packed_bytes(f)) eliminate_dead_code(f);
         sink_single_uses(f);
     }
     realign_locals(f);
