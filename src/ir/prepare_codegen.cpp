@@ -7,6 +7,51 @@
 
 namespace Ftl::IR {
 
+// Both A64 targets are little-endian. Keep the memory operation at its
+// original program point, including when a store separates it from the mask.
+// Volatile and atomic accesses are Syscalls and never match Op::Load.
+bool fold_packed_bytes(Function& f) {
+    Vec<u32> uses;
+    Replacer repl(f);
+    // (p[i >> 2] >> ((i & 3) << 3)) & 255, with one common SSA index.
+    for (Inst* mask : insts_of(f)) {
+        if (mask->op != Op::And || mask->ty != Ty::I32 || !mask->ops[1]->is_const(255)) continue;
+        Inst* shift = mask->ops[0];
+        if (shift->op != Op::Shr || shift->ty != Ty::I32) continue;
+        Inst *load = shift->ops[0], *bits = shift->ops[1];
+        if (load->op != Op::Load || load->mem != Ty::I32 || load->ty != Ty::I32 || load->mem_signed) continue;
+        Inst* addr = load->ops[0];
+        if (addr->op != Op::Add || addr->ty != Ty::I64 || addr->ops[0]->ty != Ty::I64) continue;
+        if (bits->op == Op::Trunc && bits->ops[0]->ty == Ty::I64) bits = bits->ops[0];
+        if (bits->op != Op::Shl || !bits->ops[1]->is_const(3)) continue;
+        Inst* lane = bits->ops[0];
+        if (lane->op != Op::And || !lane->ops[1]->is_const(3)) continue;
+        Inst *index = lane->ops[0], *offset = addr->ops[1];
+        if (uses.empty()) count_operand_uses(f, uses);
+        if (uses[load->id] != 1 || uses[shift->id] != 1 || uses[addr->id] != 1) continue;
+        if (index->ty == Ty::I32) {
+            // (u64)(index >> 2) << 2. Repurpose the private extension.
+            if (offset->op != Op::Shl || offset->ty != Ty::I64 || !offset->ops[1]->is_const(2) || uses[offset->id] != 1) continue;
+            Inst* ext = offset->ops[0];
+            if (ext->op != Op::ZExt || ext->ty != Ty::I64 || uses[ext->id] != 1) continue;
+            Inst* word = ext->ops[0];
+            if (word->op != Op::Shr || word->ty != Ty::I32 || word->ops[0] != index || !word->ops[1]->is_const(2)) continue;
+            set_operand(ext, 0, index);
+            index = ext;
+        } else if (index->ty != Ty::I64 || offset->op != Op::And || offset->ty != Ty::I64
+                   || offset->ops[0] != index || !offset->ops[1]->is_const(-4)) {
+            continue;
+        }
+        set_operand(addr, 1, index);
+        addr->drop_ub_flags();
+        load->mem = Ty::I8;
+        load->tbaa = 0;
+        load->set_align(1);
+        repl.set(mask, load);
+    }
+    return repl.apply(f);
+}
+
 void rebase_on_increment(Function& f) {
     Vec<Inst*> new_consts;
     UnorderedMap<Inst*, Vec<Inst*>> adds;
